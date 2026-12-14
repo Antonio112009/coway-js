@@ -210,7 +210,7 @@ describe("PurifierData", () => {
       smartModeSensitivity: null,
       filters: null,
     };
-    const data: PurifierData = { purifiers: { D1: purifier } };
+    const data: PurifierData = { failedDeviceIds: [], purifiers: { D1: purifier } };
     expect("D1" in data.purifiers).toBe(true);
     expect(data.purifiers.D1.deviceAttr.deviceId).toBe("D1");
   });

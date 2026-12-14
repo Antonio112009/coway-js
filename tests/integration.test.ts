@@ -2,7 +2,7 @@
  * Integration tests for coway-js against the real Coway IoCare API.
  *
  * Requires COWAY_USERNAME and COWAY_PASSWORD in .anton/test-app/.env
- * Tests are automatically skipped when credentials are not available.
+ * Run only with COWAY_LIVE_TESTS=1 and a dedicated test account.
  *
  * Run:  npx vitest run tests/integration.test.ts
  */
@@ -15,9 +15,8 @@ import type {
   DeviceAttributes,
   FilterInfo,
   PurifierData,
-  PurifierDeviceSummary,
 } from "../src/devices/models.js";
-import type { MaintenanceInfo } from "../src/account/maintenance.js";
+import type { PurifierDevice } from "../src/index.js";
 
 // ---------------------------------------------------------------------------
 // Load credentials from .anton/test-app/.env
@@ -54,7 +53,7 @@ function loadEnv(): { username: string; password: string } | null {
   return { username, password };
 }
 
-const creds = loadEnv();
+const creds = process.env.COWAY_LIVE_TESTS === "1" ? loadEnv() : null;
 const HAS_CREDENTIALS = creds !== null;
 
 // ---------------------------------------------------------------------------
@@ -62,7 +61,7 @@ const HAS_CREDENTIALS = creds !== null;
 // ---------------------------------------------------------------------------
 describe.skipIf(!HAS_CREDENTIALS)("Integration: Coway API", () => {
   let client: CowayClient;
-  let rawPurifiers: PurifierDeviceSummary[];
+  let devices: PurifierDevice[];
   let purifierData: PurifierData;
 
   // Use a single client for the entire suite to avoid repeated logins
@@ -83,86 +82,35 @@ describe.skipIf(!HAS_CREDENTIALS)("Integration: Coway API", () => {
     it("should log in successfully", async () => {
       await client.login();
 
-      // After login the client should have an access token and places
-      const internals = client as unknown as {
-        accessToken: string | null;
-        refreshToken: string | null;
-        tokenExpiration: Date | null;
-        places: unknown[] | null;
-        countryCode: string | null;
-      };
-
-      expect(internals.accessToken).toBeTruthy();
-      expect(internals.refreshToken).toBeTruthy();
-      expect(internals.tokenExpiration).toBeInstanceOf(Date);
-      expect((internals.tokenExpiration as Date).getTime()).toBeGreaterThan(Date.now());
-      expect(internals.countryCode).toBeTruthy();
-      expect(internals.places).toBeInstanceOf(Array);
-      expect((internals.places as unknown[]).length).toBeGreaterThan(0);
+      expect(JSON.stringify(client)).not.toContain("accessToken");
     }, 60_000);
-
-    it("places should have placeId and deviceCnt", () => {
-      const internals = client as unknown as {
-        places: { placeId: string; deviceCnt: number }[];
-      };
-
-      for (const place of internals.places) {
-        expect(place.placeId).toBeTruthy();
-        expect(typeof place.placeId).toBe("string");
-        expect(typeof place.deviceCnt).toBe("number");
-      }
-    });
-
-    it("should have at least one place with devices", () => {
-      const internals = client as unknown as {
-        places: { deviceCnt: number }[];
-      };
-      const active = internals.places.filter((p) => p.deviceCnt > 0);
-      expect(active.length).toBeGreaterThan(0);
-    });
   });
 
-  // -----------------------------------------------------------------------
   // Device discovery
   // -----------------------------------------------------------------------
   describe("Device discovery", () => {
     it("should fetch purifier device list", async () => {
-      rawPurifiers = await client.asyncGetPurifiers();
-
-      expect(rawPurifiers).toBeInstanceOf(Array);
-      expect(rawPurifiers.length).toBeGreaterThan(0);
+      devices = await client.devices.list();
+      expect(devices.length).toBeGreaterThan(0);
+      for (const device of devices) {
+        expect(device.attributes.deviceId).toBeTruthy();
+        expect(device.attributes.placeId).toBeTruthy();
+        expect(device.state).toBeNull();
+      }
     }, 60_000);
 
-    it("each device summary should have required fields", () => {
-      for (const dev of rawPurifiers) {
-        expect(dev.deviceSerial).toBeTruthy();
-        expect(typeof dev.deviceSerial).toBe("string");
-
-        expect(dev.modelCode).toBeTruthy();
-        expect(typeof dev.modelCode).toBe("string");
-
-        expect(dev.placeId).toBeTruthy();
-        expect(typeof dev.placeId).toBe("string");
-
-        expect(typeof dev.dvcNick).toBe("string");
-        expect(typeof dev.productModel).toBe("string");
-      }
-    });
-
-    it("all devices should be purifiers (categoryName)", () => {
-      for (const dev of rawPurifiers) {
-        // CATEGORY_NAME is Korean for purifier: "청정기"
-        expect(dev.categoryName).toBe("청정기");
-      }
-    });
+    it("refreshes one purifier", async () => {
+      const state = await devices[0].refresh();
+      expect(state.deviceAttr.deviceId).toBe(devices[0].attributes.deviceId);
+      expect(devices[0].state).toBe(state);
+    }, 60_000);
   });
 
-  // -----------------------------------------------------------------------
   // Full purifier data
   // -----------------------------------------------------------------------
   describe("Purifier data", () => {
     it("should fetch full purifier data", async () => {
-      purifierData = await client.asyncGetPurifiersData();
+      purifierData = await client.devices.refresh();
 
       expect(purifierData).toBeDefined();
       expect(purifierData.purifiers).toBeDefined();
@@ -174,7 +122,7 @@ describe.skipIf(!HAS_CREDENTIALS)("Integration: Coway API", () => {
 
     it("purifierData keys should match device serials", () => {
       const ids = Object.keys(purifierData.purifiers);
-      const serials = rawPurifiers.map((d) => d.deviceSerial);
+      const serials = devices.map((d) => d.attributes.deviceId);
       for (const id of ids) {
         expect(serials).toContain(id);
       }
@@ -425,41 +373,18 @@ describe.skipIf(!HAS_CREDENTIALS)("Integration: Coway API", () => {
   });
 
   // -----------------------------------------------------------------------
-  // Maintenance notices
-  // -----------------------------------------------------------------------
-  describe("Maintenance notices", () => {
-    it("should check maintenance without error", async () => {
-      await expect(
-        client.asyncServerMaintenanceNotice(),
-      ).resolves.not.toThrow();
-    }, 30_000);
+  it("reads account maintenance notices", async () => {
+    const notice = await client.checkMaintenance();
+    if (notice) expect(notice.description).toBeTypeOf("string");
+  }, 30_000);
 
-    it("maintenance info should have correct shape when present", () => {
-      const internals = client as unknown as {
-        serverMaintenance: MaintenanceInfo | null;
-      };
-      if (internals.serverMaintenance) {
-        expect(typeof internals.serverMaintenance.sequence).toBe("number");
-        expect(typeof internals.serverMaintenance.description).toBe("string");
-        // Dates can be null if not parseable from notice text
-        if (internals.serverMaintenance.startDateTime) {
-          expect(internals.serverMaintenance.startDateTime).toBeInstanceOf(Date);
-        }
-        if (internals.serverMaintenance.endDateTime) {
-          expect(internals.serverMaintenance.endDateTime).toBeInstanceOf(Date);
-        }
-      }
-    });
-  });
-
-  // -----------------------------------------------------------------------
   // Consistency checks
   // -----------------------------------------------------------------------
   describe("Consistency", () => {
     it("second fetch should return same device set", async () => {
-      const secondFetch = await client.asyncGetPurifiers();
-      const firstIds = rawPurifiers.map((d) => d.deviceSerial).sort();
-      const secondIds = secondFetch.map((d) => d.deviceSerial).sort();
+      const secondFetch = await client.devices.list();
+      const firstIds = devices.map((d) => d.attributes.deviceId).sort();
+      const secondIds = secondFetch.map((d) => d.attributes.deviceId).sort();
       expect(secondIds).toEqual(firstIds);
     }, 60_000);
 

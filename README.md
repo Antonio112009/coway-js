@@ -8,7 +8,7 @@ Typed async client for Coway AIRMEGA devices through [Coway IoCare](https://ioca
 
 ## Features
 
-- Async API built on the native `fetch` API (Node.js 18+)
+- Async API built on the native `fetch` API (Node.js 22+)
 - Fully typed interfaces for purifier state
 - Device control: power, fan speed, light, timers, modes, button lock, and more
 - Air-quality readings: PM2.5, PM10, CO₂, VOC, AQI
@@ -19,13 +19,13 @@ Typed async client for Coway AIRMEGA devices through [Coway IoCare](https://ioca
 
 ## Requirements
 
-- Node.js 18 or newer
+- Node.js 22.18+, 24.11+ or 26+
 - A Coway IoCare account with at least one registered purifier
 
 ## Installation
 
 ```bash
-npm install coway-js
+npm install https://github.com/Antonio112009/coway-js/releases/download/v2.0.0/coway-js-2.0.0.tgz
 ```
 
 ## Quick Start
@@ -37,11 +37,11 @@ const client = new CowayClient("email@example.com", "password");
 
 try {
   await client.login();
-  const data = await client.asyncGetPurifiersData();
+  const data = await client.devices.refresh();
 
   for (const [deviceId, purifier] of Object.entries(data.purifiers)) {
     console.log(`${purifier.deviceAttr.name} (${deviceId})`);
-    console.log(`  Power: ${purifier.isOn ? "On" : "Off"}`);
+    console.log(`  Power: ${purifier.isOn == null ? "Unknown" : purifier.isOn ? "On" : "Off"}`);
     console.log(`  Fan Speed: ${purifier.fanSpeed}`);
     console.log(`  PM2.5: ${purifier.particulateMatter2_5}`);
     console.log(`  AQI: ${purifier.airQualityIndex}`);
@@ -51,14 +51,14 @@ try {
 }
 ```
 
-### Using Explicit Resource Management (Node.js 22+)
+### Using a runtime or compiler with `await using` support
 
 ```typescript
 import { CowayClient } from "coway-js";
 
 await using client = new CowayClient("email@example.com", "password");
 await client.login();
-const data = await client.asyncGetPurifiersData();
+const data = await client.devices.refresh();
 ```
 
 ## Skipping Password Change Prompt
@@ -72,50 +72,73 @@ const client = new CowayClient("email@example.com", "password", {
 await client.login();
 ```
 
-## Device Control
+## Device control
 
-Every control method accepts the `deviceAttr` from a `CowayPurifier` instance:
+Call `client.devices.list()` for discovery without polling every room. Identify
+the purifier by its stable device ID. This example reads and controls only the
+selected device.
 
 ```typescript
 import { CowayClient, LightMode } from "coway-js";
 
-const client = new CowayClient("email@example.com", "password");
-await client.login();
+async function configure(client: CowayClient, deviceId: string) {
+  const devices = await client.devices.list();
+  const device = devices.find(item => item.attributes.deviceId === deviceId);
+  if (!device) throw new Error("Purifier not found");
 
-const data = await client.asyncGetPurifiersData();
-const purifier = Object.values(data.purifiers)[0];
-const attr = purifier.deviceAttr;
-
-await client.asyncSetPower(attr, true);
-await client.asyncSetAutoMode(attr);
-await client.asyncSetFanSpeed(attr, "2");
-await client.asyncSetLight(attr, true);
-await client.asyncSetLightMode(attr, LightMode.AQI_OFF);
-await client.asyncSetTimer(attr, "120");
-
-await client.close();
+  const state = await device.refresh();
+  if (state.isOn === false) await device.setPower(true);
+  await device.setMode("auto");
+  if (device.capabilities.lightModes.includes(LightMode.AQI_OFF)) {
+    await device.setLightMode(LightMode.AQI_OFF);
+  }
+}
 ```
 
-### Available Control Methods
+For account-wide polling, reuse a snapshot from the same client. The synchronous
+`forState` method makes no network requests. Pass the original object. A copy,
+a JSON round trip or a snapshot from another client will be rejected.
 
-| Method | Parameters | Description |
+```typescript
+const { purifiers, failedDeviceIds } = await client.devices.refresh();
+const state = purifiers[deviceId];
+if (state) {
+  const device = client.devices.forState(state);
+  await device.setSpeed(2);
+}
+```
+
+Commands leave `device.state` unchanged. Call `await device.refresh()` after the
+purifier has applied a command. A failed refresh preserves the last good state.
+
+## Migrating from 1.x to 2.0
+
+Version 2 removes client-level device methods without a deprecation period.
+Keep the existing login and close calls. Await each replacement below.
+
+| Old client method | Replacement | Values or result |
 |---|---|---|
-| `asyncSetPower()` | `isOn: boolean` | Turn purifier on or off |
-| `asyncSetAutoMode()` | — | Switch to auto mode |
-| `asyncSetNightMode()` | — | Switch to night mode |
-| `asyncSetEcoMode()` | — | Switch to eco mode (AP-1512HHS only) |
-| `asyncSetRapidMode()` | — | Switch to rapid mode (250s only) |
-| `asyncSetFanSpeed()` | `speed: "1" \| "2" \| "3"` | Set fan speed |
-| `asyncSetLight()` | `lightOn: boolean` | Toggle light on/off (not for 250s) |
-| `asyncSetLightMode()` | `lightMode: LightModeValue` | Set light mode for advanced models |
-| `asyncSetTimer()` | `time: "0" \| "60" \| "120" \| "240" \| "480"` | Off timer in minutes |
-| `asyncSetSmartModeSensitivity()` | `sensitivity: "1" \| "2" \| "3"` | Smart mode sensitivity |
-| `asyncSetButtonLock()` | `value: "0" \| "1"` | Button lock on/off |
-| `asyncChangePrefilterSetting()` | `value: 2 \| 3 \| 4` | Wash frequency in weeks |
+| `asyncGetPurifiers` | `client.devices.list()` | Array of `PurifierDevice` objects |
+| `asyncGetPurifiersData` | `client.devices.refresh()` | Account snapshot with partial failures |
+| `asyncSetPower` | `device.setPower(true)` | Boolean |
+| `asyncSetFanSpeed` | `device.setSpeed(2)` | Number 1, 2 or 3 |
+| `asyncSetAutoMode`, `asyncSetNightMode`, `asyncSetEcoMode`, `asyncSetRapidMode` | `device.setMode("auto")` | Check `device.capabilities.modes` |
+| `asyncSetLight` | `device.setLight(true)` | Boolean with model-specific encoding |
+| `asyncSetLightMode` | `device.setLightMode(LightMode.OFF)` | Multi-mode models only |
+| `asyncSetTimer` | `device.setTimer(120)` | 0, 60, 120, 240 or 480 minutes. Zero cancels the timer |
+| `asyncSetSmartModeSensitivity` | `device.setSensitivity(2)` | 1 sensitive, 2 moderate, 3 insensitive |
+| `asyncSetButtonLock` | `device.setButtonLock(true)` | Boolean |
+| `asyncChangePrefilterSetting` | `device.setPrefilterCycle(3)` | 2, 3 or 4 weeks |
+| `asyncFetchControlStatus` | `device.controlStatus()` | Raw control payload |
+| `asyncServerMaintenanceNotice` | `client.checkMaintenance()` | Latest maintenance notice or null |
+
+Raw device, air, filter, timer and connection helpers are internal. Use
+`device.refresh()` for typed readings. Use the typed controls above in place
+of `asyncControlPurifier`. The client no longer accepts raw control codes.
 
 ## Data Model
 
-`asyncGetPurifiersData()` returns a `PurifierData` object containing a `purifiers` record keyed by device ID.
+`await client.devices.refresh()` returns a `PurifierData` object containing a `purifiers` record keyed by device ID.
 
 Each `CowayPurifier` includes:
 
@@ -133,7 +156,6 @@ Each `CowayPurifier` includes:
 |---|---|---|
 | `isOn` | `boolean \| null` | Power state |
 | `autoMode` | `boolean \| null` | Auto mode |
-| `autoEcoMode` | `boolean \| null` | Auto eco mode |
 | `ecoMode` | `boolean \| null` | Eco mode |
 | `nightMode` | `boolean \| null` | Night mode |
 | `rapidMode` | `boolean \| null` | Rapid mode |
@@ -185,7 +207,7 @@ Each `CowayPurifier` includes:
 
 ## Exceptions
 
-All errors extend `CowayError`:
+Catch `CowayError` for service and validation errors. Native fetch errors and timeouts may also propagate.
 
 ```typescript
 import { AuthError, CowayError, PasswordExpired } from "coway-js";
@@ -206,8 +228,9 @@ import { AuthError, CowayError, PasswordExpired } from "coway-js";
 ```bash
 git clone https://github.com/antonio112009/coway-js.git
 cd coway-js
-npm install
+npm ci
 npm run build
+npm run check:package
 npm test
 npm run lint
 ```
@@ -215,3 +238,17 @@ npm run lint
 ## License
 
 [MIT](LICENSE)
+
+## Polling and authentication
+
+Results include failedDeviceIds when individual devices cannot be read. An
+account error or failure of every device rejects the poll. Missing power
+readings are null. Supply information is cached for up to ten minutes.
+
+CowayClient.fromTokenProvider(getValidToken) accepts an asynchronous function
+returning a valid bearer token. The host manages expiry and refresh. This is
+an adapter for applications with an existing token provider. Registration and
+the official Coway device authorization flow are pending provider documentation.
+
+Run npm test for offline tests. Live tests require explicit COWAY_LIVE_TESTS=1
+and local credentials. The control suite can change real device settings.

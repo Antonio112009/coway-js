@@ -76,6 +76,7 @@ export interface PurifierTimerInfo {
 /** Container for all purifier data. */
 export interface PurifierData {
   purifiers: Record<string, CowayPurifier>;
+  failedDeviceIds: string[];
 }
 
 /** Full state of a Coway IoCare Purifier. */
