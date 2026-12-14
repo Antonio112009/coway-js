@@ -22,3 +22,6 @@ export {
   RateLimited,
   ServerMaintenance,
 } from "./errors.js";
+export { DeviceCollection, PurifierDevice } from "./devices/collection.js";
+export type { DeviceCapabilities, PurifierMode, FanSpeed } from "./devices/capabilities.js";
+export type { MaintenanceInfo } from "./account/maintenance.js";

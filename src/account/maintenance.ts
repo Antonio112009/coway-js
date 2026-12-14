@@ -1,6 +1,6 @@
 /** Server maintenance notice handling for Coway IoCare API. */
 
-import * as cheerio from "cheerio";
+import { parse, elements, textContent } from "../html.js";
 
 import { Endpoint, Header, Parameter } from "../constants.js";
 import { CowayError } from "../errors.js";
@@ -21,7 +21,12 @@ export class CowayMaintenanceClient extends CowayAuthClient {
   protected serverMaintenance: MaintenanceInfo | null = null;
   private noticesCheckedAt: Date | null = null;
 
-  async asyncServerMaintenanceNotice(): Promise<void> {
+  async maintenanceNotice(): Promise<MaintenanceInfo | null> {
+    await this.fetchMaintenanceNotice();
+    return this.serverMaintenance;
+  }
+
+  async fetchMaintenanceNotice(): Promise<void> {
     if (this.checkToken) {
       await this._checkToken();
     }
@@ -29,7 +34,6 @@ export class CowayMaintenanceClient extends CowayAuthClient {
     const now = new Date();
 
     if (
-      this.serverMaintenance &&
       this.noticesCheckedAt &&
       now.getTime() - this.noticesCheckedAt.getTime() < NOTICES_CHECK_INTERVAL
     ) {
@@ -66,7 +70,10 @@ export class CowayMaintenanceClient extends CowayAuthClient {
     this.noticesCheckedAt = now;
 
     const notices = listResponse.data?.content as JsonObject[] | undefined;
-    if (!notices?.length) return;
+    if (!notices?.length) {
+      this.serverMaintenance = null;
+      return;
+    }
 
     const noticeSeq = notices[0].noticeSeq as number;
 
@@ -94,12 +101,12 @@ export class CowayMaintenanceClient extends CowayAuthClient {
       );
     }
 
-    const $ = cheerio.load(latestNotice.data.content as string);
+    const page = parse(latestNotice.data.content as string);
     const noticeLines: string[] = [];
     const searchResultRef: { value: string[] | null } = { value: null };
 
-    $("p").each((_, el) => {
-      const text = $(el).text();
+    elements(page, "p").forEach((el) => {
+      const text = textContent(el);
       if (text === "\u00a0") return;
       noticeLines.push(text);
       const lowerText = text.toLowerCase();

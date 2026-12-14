@@ -23,15 +23,15 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: main
           fetch-depth: 0
           token: ${{ secrets.RELEASE_TOKEN }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
-          node-version: "22"
+          node-version: "24"
           cache: npm
 
       - name: Validate release label
@@ -55,7 +55,7 @@ jobs:
           MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
         run: |
           head_message=$(git log -1 --format=%s main)
-          if printf '%s\n' "$head_message" | grep -qE '^Bump version to '; then
+          if grep -qE '^Bump version to ' <<< "$head_message"; then
             version=$(node -p "require('./package.json').version")
             echo "released=true" >> "$GITHUB_OUTPUT"
             echo "version=${version}" >> "$GITHUB_OUTPUT"
@@ -66,7 +66,7 @@ jobs:
           first_descendant=$(git rev-list --ancestry-path --reverse "${MERGE_SHA}..main" | head -n 1)
           if [ -n "$first_descendant" ]; then
             first_message=$(git log -1 --format=%s "$first_descendant")
-            if printf '%s\n' "$first_message" | grep -qE '^Bump version to '; then
+            if grep -qE '^Bump version to ' <<< "$first_message"; then
               echo "released=true" >> "$GITHUB_OUTPUT"
               echo "version=${first_message#Bump version to }" >> "$GITHUB_OUTPUT"
               echo "Found existing release bump for this merge."
@@ -129,7 +129,7 @@ jobs:
     if: needs.bump-version.result == 'success'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: development
           fetch-depth: 0
@@ -147,22 +147,37 @@ jobs:
     if: needs.bump-version.result == 'success'
     runs-on: ubuntu-latest
     permissions:
+      contents: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: v${{ needs.bump-version.outputs.version }}
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
-          node-version: "22"
+          node-version: "24"
           cache: npm
           registry-url: "https://registry.npmjs.org"
 
       - run: npm ci
-      - run: npm run build
+      - run: npm run prepublishOnly
+      - run: npm run check:package
+      - name: Attach the installable package to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.bump-version.outputs.version }}
+        run: |
+          file=$(npm pack --silent)
+          if gh release view "v$VERSION" --json assets --jq '.assets[].name' | grep -Fxq "$file"; then
+            gh release download "v$VERSION" --pattern "$file" --dir "$RUNNER_TEMP"
+            cmp "$file" "$RUNNER_TEMP/$file"
+          else
+            gh release upload "v$VERSION" "$file"
+          fi
 
       - name: Publish to npm
-        run: npm publish --provenance --access public
+        run: npm publish "coway-js-${{ needs.bump-version.outputs.version }}.tgz" --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

@@ -242,7 +242,7 @@ describe("buildPurifier", () => {
     expect(purifier.isOn).toBe(true);
     expect(purifier.autoMode).toBe(true);
     expect(purifier.fanSpeed).toBe(2);
-    expect(purifier.lightOn).toBe(true);
+    expect(purifier.lightOn).toBe(false);
     expect(purifier.lightMode).toBe(2);
     expect(purifier.mcuVersion).toBe("2.0.1");
     expect(purifier.networkStatus).toBe(true);
@@ -414,7 +414,7 @@ describe("buildParsedInfoFromJson", () => {
     expect(purifier.isOn).toBe(true);
     expect(purifier.autoMode).toBe(true);
     expect(purifier.fanSpeed).toBe(2);
-    expect(purifier.lightOn).toBe(true);
+    expect(purifier.lightOn).toBe(false);
     expect(purifier.particulateMatter2_5).toBe(15);
     expect(purifier.particulateMatter10).toBe(25);
     expect(purifier.carbonDioxide).toBe(450);

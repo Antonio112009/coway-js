@@ -11,7 +11,9 @@ import {
 import {
   AuthError,
   CowayError,
-  NoPurifiers,
+  PasswordExpired,
+  RateLimited,
+  ServerMaintenance,
 } from "../errors.js";
 import {
   CowayMaintenanceClient,
@@ -19,7 +21,6 @@ import {
 import type {
   CowayPurifier,
   FilterSupply,
-  PurifierData,
   PurifierDeviceSummary,
   PurifierTimerInfo,
   UserDeviceInfo,
@@ -33,9 +34,41 @@ import {
 } from "./parser.js";
 import type { JsonObject } from "../types.js";
 
+export function isLocalFailure(error: unknown): boolean {
+  if (error instanceof AuthError || error instanceof RateLimited ||
+      error instanceof PasswordExpired || error instanceof ServerMaintenance) return false;
+  return error instanceof CowayError ||
+    (error instanceof DOMException && error.name === "TimeoutError") ||
+    (error instanceof TypeError && error.message === "fetch failed");
+}
+
+async function optional<T>(request: Promise<T>, fallback: T): Promise<T> {
+  try {
+    return await request;
+  } catch (error) {
+    if (!isLocalFailure(error)) throw error;
+    return fallback;
+  }
+}
+
+export interface InventoryEntry {
+  dev: PurifierDeviceSummary;
+  metadata: UserDeviceInfo | null;
+}
+
 export class CowayDataClient extends CowayMaintenanceClient {
+  protected readonly filterCache = new Map<string, { time: number; rows: FilterSupply[] }>();
+
+  private async filtersFor(dev: PurifierDeviceSummary): Promise<FilterSupply[]> {
+    const cached = this.filterCache.get(dev.deviceSerial);
+    if (cached && performance.now() - cached.time < 600_000) return cached.rows;
+    const rows = await this.fetchFilterStatus(dev.placeId, dev.deviceSerial, dev.dvcNick);
+    if (rows.length) this.filterCache.set(dev.deviceSerial, { time: performance.now(), rows });
+    return rows;
+  }
+
   /** Get all purifiers linked to Coway account. */
-  async asyncGetPurifiers(): Promise<PurifierDeviceSummary[]> {
+  async discover(): Promise<PurifierDeviceSummary[]> {
     if (!this.places) {
       await this.login();
     }
@@ -69,11 +102,12 @@ export class CowayDataClient extends CowayMaintenanceClient {
         .filter((device) => device.categoryName === CATEGORY_NAME)
         .map((device) => ({
           ...device,
-          placeId: String(device.placeId),
-          deviceSerial: String(device.deviceSerial),
-          modelCode: String(device.modelCode),
-          productModel: String(device.productModel),
-        }));
+          placeId: String(device.placeId ?? place.placeId),
+          deviceSerial: String(device.deviceSerial ?? ""),
+          modelCode: String(device.modelCode ?? ""),
+          productModel: String(device.productModel ?? ""),
+        }))
+        .filter(device => device.deviceSerial && device.placeId);
     };
 
     try {
@@ -90,87 +124,59 @@ export class CowayDataClient extends CowayMaintenanceClient {
     }
   }
 
-  /** Return PurifierData with all Purifier Devices. */
-  async asyncGetPurifiersData(): Promise<PurifierData> {
-    if (!this.places) {
-      await this.login();
+  async inventory(): Promise<InventoryEntry[]> {
+    const devices = await this.discover();
+    if (!devices.length) return [];
+    const metadata = await optional(this.fetchUserDeviceMap(), new Map<string, UserDeviceInfo>());
+    return devices.map(dev => ({ dev, metadata: metadata.get(dev.deviceSerial) ?? null }));
+  }
+
+  async checkMaintenance(): Promise<void> {
+    await optional(this.fetchMaintenanceNotice(), undefined);
+  }
+
+  async readDevice({ dev, metadata }: InventoryEntry): Promise<CowayPurifier> {
+    const serial = dev.deviceSerial;
+    const parts = await Promise.allSettled([
+      this.fetchControlStatus(serial, metadata),
+      optional(this.fetchAirHome(serial, metadata), {}),
+      optional(this.filtersFor(dev), []),
+      optional(this.fetchTimer(serial, dev.dvcNick), {}),
+    ] as const);
+    for (const part of parts) {
+      if (part.status === "rejected" && !isLocalFailure(part.reason)) throw part.reason;
     }
-
-    const purifiers = await this.asyncGetPurifiers();
-    if (!purifiers.length) {
-      throw new NoPurifiers(
-        `No purifiers found for any IoCare+ places associated with ${this.username}.`,
-      );
+    const [control, air, filters, timer] = parts;
+    if (control.status === "rejected") throw control.reason;
+    if (air.status === "rejected") throw air.reason;
+    if (filters.status === "rejected") throw filters.reason;
+    if (timer.status === "rejected") throw timer.reason;
+    const info = buildParsedInfoFromJson(control.value, air.value, metadata);
+    for (const [key, supply] of Object.entries(buildFilterDict(filters.value))) {
+      const fallback = info.filterInfo[key]?.filterRemain;
+      info.filterInfo[key] = { ...supply, filterRemain: supply.filterRemain ?? fallback };
     }
+    const offTimer = timer.value.offTimer ?? info.statusInfo["0008"];
+    info.timerInfo = offTimer == null ? null : String(offTimer);
 
-    this.checkToken = false;
-
-    try {
-      await this.asyncServerMaintenanceNotice();
-
-      // Fetch rich device metadata from iocareapi (matched by serial)
-      const userDeviceMap = await this.asyncFetchUserDeviceMap();
-
-      const deviceData: Record<string, CowayPurifier> = {};
-
-      const results = await Promise.all(
-        purifiers.map(async (dev) => {
-          const nick = dev.dvcNick as string;
-          const userDevice = userDeviceMap.get(dev.deviceSerial) ?? null;
-
-          const [controlData, airData, filterInfo, timer] = await Promise.all([
-            this.asyncFetchControlStatus(dev.deviceSerial, userDevice),
-            this.asyncFetchAirHome(dev.deviceSerial, userDevice),
-            this.asyncFetchFilterStatus(
-              dev.placeId,
-              dev.deviceSerial,
-              nick,
-            ),
-            this.asyncFetchTimer(dev.deviceSerial, nick),
-          ]);
-
-          const parsedInfo = buildParsedInfoFromJson(controlData, airData, userDevice);
-          parsedInfo.filterInfo = buildFilterDict(filterInfo);
-          parsedInfo.timerInfo = timer.offTimer ?? null;
-
-          // HTML scrape for MCU version + lux sensor (not in IoT API).
-          const modelCode = String(dev.modelCode ?? dev.productModel ?? "");
-          const placeId = String(dev.placeId);
-          const serial = dev.deviceSerial;
-          try {
-            const html = await this.getPurifierHtml(nick, serial, modelCode, placeId);
-            const purifierInfo = parsePurifierHtml(html);
-            if (purifierInfo) {
-              const supplements = extractHtmlSupplements(purifierInfo);
-              if (supplements.mcuVersion) {
-                parsedInfo.mcuInfo = { currentMcuVer: supplements.mcuVersion };
-              }
-              if (supplements.lux != null) {
-                parsedInfo.sensorInfo[SensorCode.LUX] = supplements.lux;
-              }
-            }
-          } catch {
-            // HTML supplement fetch failed — skip MCU/lux
-          }
-
-          return { dev, parsedInfo, filterInfo };
-        }),
-      );
-
-      for (const entry of results) {
-        const purifier = buildPurifier(entry.dev, entry.parsedInfo, entry.filterInfo);
-        const id = purifier.deviceAttr.deviceId;
-        if (id) deviceData[id] = purifier;
+    if (!this.tokenProvider) {
+      try {
+        const html = await this.getPurifierHtml(dev.dvcNick, serial, dev.modelCode || dev.productModel, dev.placeId);
+        const page = parsePurifierHtml(html);
+        if (page) {
+          const extra = extractHtmlSupplements(page);
+          if (extra.mcuVersion) info.mcuInfo = { currentMcuVer: extra.mcuVersion };
+          if (extra.lux != null) info.sensorInfo[SensorCode.LUX] = extra.lux;
+        }
+      } catch (error) {
+        if (!isLocalFailure(error)) throw error;
       }
-
-      return { purifiers: deviceData };
-    } finally {
-      this.checkToken = true;
     }
+    return buildPurifier(dev, info, filters.value);
   }
 
   /** Fetch user devices from iocareapi and return a map keyed by serial. */
-  async asyncFetchUserDeviceMap(): Promise<Map<string, UserDeviceInfo>> {
+  async fetchUserDeviceMap(): Promise<Map<string, UserDeviceInfo>> {
     if (this.checkToken) {
       await this._checkToken();
     }
@@ -214,7 +220,7 @@ export class CowayDataClient extends CowayMaintenanceClient {
   }
 
   /** Fetch control status from iocareapi (replaces HTML status scraping). */
-  async asyncFetchControlStatus(
+  async fetchControlStatus(
     devId: string,
     userDevice: UserDeviceInfo | null,
   ): Promise<JsonObject> {
@@ -245,7 +251,7 @@ export class CowayDataClient extends CowayMaintenanceClient {
   }
 
   /** Fetch air quality / home data from iocareapi (replaces HTML sensor scraping). */
-  async asyncFetchAirHome(
+  async fetchAirHome(
     devId: string,
     userDevice: UserDeviceInfo | null,
   ): Promise<JsonObject> {
@@ -283,7 +289,7 @@ export class CowayDataClient extends CowayMaintenanceClient {
   }
 
   /** Fetch Pre-filter and MAX2 filter states. */
-  async asyncFetchFilterStatus(
+  async fetchFilterStatus(
     placeId: string,
     serial: string,
     name: string,
@@ -292,7 +298,8 @@ export class CowayDataClient extends CowayMaintenanceClient {
       await this._checkToken();
     }
 
-    const url = `${Endpoint.SECONDARY_BASE}${Endpoint.PLACES}/${placeId}/devices/${serial}/supplies`;
+    const base = this.tokenProvider ? Endpoint.BASE_URI : Endpoint.SECONDARY_BASE;
+    const url = `${base}${Endpoint.PLACES}/${placeId}/devices/${serial}/supplies`;
     const headers: Record<string, string> = {
       region: "NUS",
       accept: "application/json, text/plain, */*",
@@ -302,7 +309,7 @@ export class CowayDataClient extends CowayMaintenanceClient {
     };
     const params: Record<string, string> = {
       membershipYn: "N",
-      membershipType: "",
+      ...(this.tokenProvider ? {} : { membershipType: "" }),
       langCd: Header.ACCEPT_LANG,
     };
 
@@ -312,14 +319,18 @@ export class CowayDataClient extends CowayMaintenanceClient {
         `Failed to get filter status for purifier ${name}: ${JSON.stringify(response.error)}`,
       );
     }
-    return (response.data?.suppliesList as FilterSupply[]) ?? [];
+    const rows = response.data?.suppliesList as FilterSupply[] | undefined;
+    if (!Array.isArray(rows)) return [];
+    return rows.filter(row => row && row.filterRemainStatus !== "NONE" &&
+      row.filterRemainStatus !== "UNAVAILABLE");
   }
 
   /** Get the current timer setting. */
-  async asyncFetchTimer(
+  async fetchTimer(
     serial: string,
     name: string,
   ): Promise<PurifierTimerInfo> {
+    if (this.tokenProvider) return {};
     if (this.checkToken) {
       await this._checkToken();
     }
@@ -340,39 +351,5 @@ export class CowayDataClient extends CowayMaintenanceClient {
       );
     }
     return (response.data as PurifierTimerInfo | undefined) ?? { offTimer: null };
-  }
-
-  /** Fetch device connection status via the IoT JSON API. */
-  async asyncFetchDeviceConn(
-    devId: string,
-    userDevice: UserDeviceInfo | null,
-  ): Promise<JsonObject> {
-    if (this.checkToken) {
-      await this._checkToken();
-    }
-
-    const params: Record<string, string> = {
-      devId,
-      mqttDevice: "true",
-    };
-    if (userDevice) {
-      params.dvcBrandCd = userDevice.dvcBrandCd;
-      params.dvcTypeCd = userDevice.dvcTypeCd;
-      params.prodName = userDevice.prodName;
-    }
-
-    const response = await this.getIocareApiEndpoint(
-      IocareApi.DEVICE_CONN,
-      TrCode.DEVICE_CONN,
-      params,
-    );
-
-    if ("error" in response) {
-      throw new CowayError(
-        `Failed to get device connection for ${devId}: ${JSON.stringify(response.error)}`,
-      );
-    }
-
-    return (response.data as JsonObject) ?? {};
   }
 }

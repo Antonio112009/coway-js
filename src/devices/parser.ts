@@ -1,6 +1,7 @@
+import { capabilitiesFor } from "./capabilities.js";
 /** Parsing logic for building CowayPurifier objects from raw API/HTML data. */
 
-import * as cheerio from "cheerio";
+import { parse, elements, textContent } from "../html.js";
 
 import type {
   CowayPurifier,
@@ -21,24 +22,23 @@ import type { JsonObject } from "../types.js";
 export function parsePurifierHtml(
   html: string,
 ): JsonObject | null {
-  const $ = cheerio.load(html);
-
   try {
-    const scripts = $("script")
-      .toArray()
-      .filter((el) => $(el).text().includes("sensorInfo"));
-
-    if (!scripts.length) {
+    const scriptText = elements(parse(html), "script")
+      .map(textContent)
+      .find((text) => text.includes("sensorInfo"));
+    if (!scriptText) {
       throw new Error("No script with sensorInfo found");
     }
-
-    const scriptText = $(scripts[0]).text();
     const startIndex = scriptText.indexOf("{");
     const endIndex = scriptText.lastIndexOf("}");
-    const extracted = scriptText
-      .slice(startIndex, endIndex + 1)
-      .replace(/\\/g, "");
-    const purifierJson = JSON.parse(extracted);
+    const extracted = scriptText.slice(startIndex, endIndex + 1);
+    let purifierJson;
+    try {
+      purifierJson = JSON.parse(extracted);
+    } catch {
+      // The webview can embed JSON as a quoted JavaScript string.
+      purifierJson = JSON.parse(JSON.parse('"' + extracted + '"'));
+    }
 
     if (!("children" in purifierJson)) {
       return null;
@@ -150,6 +150,7 @@ export function parseControlStatus(data: JsonObject): JsonObject {
   const controlStatus = data?.controlStatus ?? {};
   const result: JsonObject = {};
   for (const [key, value] of Object.entries(controlStatus)) {
+    if (value == null || value === "") continue;
     const num = Number(value);
     result[key] = Number.isNaN(num) ? value : num;
   }
@@ -160,13 +161,27 @@ export function parseControlStatus(data: JsonObject): JsonObject {
  * Parse the iocareapi air/home response into sensor info and network status.
  * Maps named IAQ fields to internal sensor keys via IAQ_FIELD_MAP.
  */
+function online(value: unknown): boolean | null {
+  if (value && typeof value === "object") {
+    const status = value as JsonObject;
+    value = status.isOnline ?? status.netStatus;
+  }
+  if (typeof value === "string") value = value.trim().toLowerCase();
+  if (value === true || value === 1) return true;
+  if (value === false || value === 0) return false;
+  if (typeof value !== "string") return null;
+  if (["true", "1", "online", "y"].includes(value)) return true;
+  if (["false", "0", "offline", "n"].includes(value)) return false;
+  return null;
+}
+
 export function parseAirHome(data: JsonObject): {
   sensorInfo: JsonObject;
   networkInfo: JsonObject;
   aqGrade: JsonObject | null;
 } {
   const iaq = data?.IAQ ?? {};
-  const netStatus = data?.netStatus ?? {};
+  const netStatus = data?.netStatus;
 
   const sensorInfo: JsonObject = {};
 
@@ -188,13 +203,8 @@ export function parseAirHome(data: JsonObject): {
 
   // Network info
   const networkInfo: JsonObject = {};
-  if (netStatus && typeof netStatus === "object") {
-    if ("isOnline" in netStatus) {
-      networkInfo.wifiConnected = netStatus.isOnline === "Y" || netStatus.isOnline === true;
-    } else if ("netStatus" in netStatus) {
-      networkInfo.wifiConnected = netStatus.netStatus === "online";
-    }
-  }
+  const connected = online(netStatus);
+  if (connected != null) networkInfo.wifiConnected = connected;
 
   // AQ grade
   let aqGrade: JsonObject | null = null;
@@ -216,6 +226,17 @@ export function buildParsedInfoFromJson(
 ): ParsedInfo {
   const statusInfo = parseControlStatus(controlData);
   const { sensorInfo, networkInfo, aqGrade } = parseAirHome(airData);
+  const connected = online(controlData.netStatus);
+  if (connected != null) networkInfo.wifiConnected = connected;
+  const filterInfo: JsonObject = {};
+  for (const item of Array.isArray(airData.filterList) ? airData.filterList : []) {
+    const name = String(item?.filterName ?? "").toLowerCase();
+    const pct = Number(item?.filterPer);
+    if (item?.filterPer == null || item.filterPer === "" || !Number.isFinite(pct)) continue;
+    if (/pre|프리필터/.test(name)) filterInfo["pre-filter"] = { filterRemain: pct };
+    else if (name.includes("max2")) filterInfo.max2 = { filterRemain: pct };
+    else if (/odor|탈취/.test(name)) filterInfo["odor-filter"] = { filterRemain: pct };
+  }
 
   const deviceInfo: JsonObject = {};
   if (userDevice) {
@@ -230,7 +251,7 @@ export function buildParsedInfoFromJson(
     sensorInfo,
     statusInfo,
     aqGrade,
-    filterInfo: {},
+    filterInfo,
     timerInfo: null,
   };
 }
@@ -260,8 +281,7 @@ export function buildFilterDict(
 /** Extract plain text from the supply HTML content snippet. */
 function parseSupplyDescription(htmlContent: string): string | null {
   if (!htmlContent) return null;
-  const $ = cheerio.load(htmlContent);
-  const text = $.text().trim();
+  const text = textContent(parse(htmlContent)).trim();
   return text || null;
 }
 
@@ -311,7 +331,7 @@ export function buildPurifier(
     deviceId: dev.deviceSerial != null ? String(dev.deviceSerial) : null,
     model: deviceInfo.productName != null ? String(deviceInfo.productName) : null,
     modelCode: dev.productModel != null ? String(dev.productModel) : null,
-    code: deviceInfo.modelCode != null ? String(deviceInfo.modelCode) : null,
+    code: deviceInfo.modelCode != null ? String(deviceInfo.modelCode) : dev.modelCode || null,
     name: dev.dvcNick != null ? String(dev.dvcNick) : null,
     productName: deviceInfo.prodName != null ? String(deviceInfo.prodName) : null,
     placeId: dev.placeId != null ? String(dev.placeId) : null,
@@ -363,13 +383,14 @@ export function buildPurifier(
     deviceAttr,
     mcuVersion: (parsedInfo.mcuInfo.currentMcuVer as string) ?? null,
     networkStatus,
-    isOn: status["0001"] === 1,
-    autoMode: modeValue === 1,
-    ecoMode: modeValue === 6,
-    nightMode: modeValue === 2,
-    rapidMode: modeValue === 5,
+    isOn: online(status["0001"]),
+    autoMode: modeValue == null ? null : modeValue === 1,
+    ecoMode: modeValue == null ? null : modeValue === 6,
+    nightMode: modeValue == null ? null : modeValue === 2,
+    rapidMode: modeValue == null ? null : modeValue === 5,
     fanSpeed: (status["0003"] as number) ?? null,
-    lightOn: status["0007"] === 2,
+    lightOn: status["0007"] == null ? null :
+      capabilitiesFor(deviceAttr).lightModes.length > 2 ? status["0007"] !== 2 : status["0007"] === 2,
     lightMode: (status["0007"] as number) ?? null,
     buttonLock: (status["0024"] as number) ?? null,
     timer: parsedInfo.timerInfo,
