@@ -8,7 +8,7 @@ Typed async client for Coway AIRMEGA devices through [Coway IoCare](https://ioca
 
 ## Features
 
-- Async API built on the native `fetch` API (Node.js 18+)
+- Async API built on the native `fetch` API (Node.js 22+)
 - Fully typed interfaces for purifier state
 - Device control: power, fan speed, light, timers, modes, button lock, and more
 - Air-quality readings: PM2.5, PM10, CO₂, VOC, AQI
@@ -19,7 +19,7 @@ Typed async client for Coway AIRMEGA devices through [Coway IoCare](https://ioca
 
 ## Requirements
 
-- Node.js 18 or newer
+- Node.js 22.18+, 24.11+ or 26+
 - A Coway IoCare account with at least one registered purifier
 
 ## Installation
@@ -215,3 +215,17 @@ npm run lint
 ## License
 
 [MIT](LICENSE)
+
+## Polling and authentication
+
+Results include failedDeviceIds when individual devices cannot be read. An
+account error or failure of every device rejects the poll. Missing power
+readings are null. Supply information is cached for up to ten minutes.
+
+CowayClient.fromTokenProvider(getValidToken) accepts an asynchronous function
+returning a valid bearer token. The host manages expiry and refresh. This is
+an adapter for applications with an existing token provider. Registration and
+the official Coway device authorization flow are pending provider documentation.
+
+Run npm test for offline tests. Live tests require explicit COWAY_LIVE_TESTS=1
+and local credentials. The control suite can change real device settings.

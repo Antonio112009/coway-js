@@ -1,9 +1,6 @@
 /** Constants for coway-js. */
 
-import { createRequire } from "node:module";
-
-const require = createRequire(import.meta.url);
-const pkg = require("../package.json") as { version: string };
+import pkg from "../package.json" with { type: "json" };
 export const VERSION = pkg.version;
 
 export const DEFAULT_TIMEZONE = "America/Kentucky/Louisville";

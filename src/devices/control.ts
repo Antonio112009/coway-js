@@ -31,6 +31,10 @@ export class CowayControlClient extends CowayDataClient {
     commandName: string,
   ): void {
     if (typeof response === "object" && response !== null) {
+      if ("error" in response) throw new CowayError("Coway rejected " + commandName);
+      if (response.code != null && response.code !== "S1000") {
+        throw new CowayError("Coway rejected " + commandName + " (code " + String(response.code) + ")");
+      }
       const header = response.header ?? {};
       if ("error_code" in header) {
         throw new CowayError(
@@ -240,5 +244,6 @@ export class CowayControlClient extends CowayDataClient {
 
     const response = await this.controlCommandResponse(resp);
     this.validateControlResponse(response, "prefilter");
+    this.filterCache.delete(deviceId);
   }
 }

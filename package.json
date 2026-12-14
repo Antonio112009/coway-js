@@ -47,18 +47,18 @@
   },
   "homepage": "https://github.com/antonio112009/coway-js#readme",
   "engines": {
-    "node": ">=18.0.0"
+    "node": "^22.18.0 || ^24.11.0 || >=26.0.0"
   },
   "dependencies": {
-    "cheerio": "^1.2.0"
+    "parse5": "^8.0.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@types/node": "^25.3.5",
-    "eslint": "^10.0.3",
-    "tsup": "^8.5.1",
-    "typescript": "^5.9.3",
-    "typescript-eslint": "^8.56.1",
-    "vitest": "^4.0.18"
+    "@types/node": "^22.18.0",
+    "eslint": "^10.17.0",
+    "tsup": "^9.0.0",
+    "typescript": "^6.0.0",
+    "typescript-eslint": "^8.76.0",
+    "vitest": "^5.1.2"
   }
 }

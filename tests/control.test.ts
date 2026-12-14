@@ -29,3 +29,20 @@ describe("control validation", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
+
+it("rejects unsuccessful command codes even on HTTP 200", async () => {
+  const client = CowayClient.fromTokenProvider(async () => "token");
+  vi.spyOn(client, "asyncControlPurifier").mockResolvedValue({ code: "F1014" });
+  await expect(client.asyncSetPower({} as DeviceAttributes, true)).rejects.toThrow("F1014");
+});
+
+it("shares provider calls without password fallback", async () => {
+  const provider = vi.fn(async () => "token");
+  const client = CowayClient.fromTokenProvider(provider);
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ code: "S1000" }));
+  const device = { placeId: "1", deviceId: "one" } as DeviceAttributes;
+  await Promise.all([client.asyncSetPower(device, true), client.asyncSetPower(device, false)]);
+  expect(provider).toHaveBeenCalledTimes(1);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch.mock.calls[0][1]?.headers).toMatchObject({ authorization: "Bearer token" });
+});

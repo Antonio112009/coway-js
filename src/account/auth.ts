@@ -1,6 +1,6 @@
 /** Authentication layer for Coway IoCare API. */
 
-import * as cheerio from "cheerio";
+import { attribute, elements, formAction, parse, textContent } from "../html.js";
 
 import {
   TIMEOUT,
@@ -18,6 +18,11 @@ import {
   ServerMaintenance,
 } from "../errors.js";
 import { CowayHttpClient } from "../transport/http.js";
+
+function tokenLifetime(data: { expiresIn?: unknown; expires_in?: unknown }): number {
+  const seconds = Number(data.expiresIn ?? data.expires_in);
+  return (Number.isFinite(seconds) && seconds > 0 ? seconds : 3600) * 1000;
+}
 
 interface PlaceSummary {
   deviceCnt: number;
@@ -40,6 +45,15 @@ export class CowayAuthClient extends CowayHttpClient {
   protected countryCode: string | null = null;
   protected places: PlaceSummary[] | null = null;
   protected checkToken = true;
+  protected tokenProvider?: () => Promise<string>;
+  private loginPending: Promise<void> | null = null;
+  private refreshPending: Promise<void> | null = null;
+
+  private async readToken(): Promise<void> {
+    const token = await this.tokenProvider?.();
+    if (!token?.trim()) throw new AuthError("Token provider returned no access token");
+    this.accessToken = token;
+  }
 
   constructor(options: CowayAuthClientOptions) {
     super({ timeout: options.timeout ?? TIMEOUT });
@@ -104,12 +118,12 @@ export class CowayAuthClient extends CowayHttpClient {
     }
 
     const htmlPage = await response.text();
-    const $ = cheerio.load(htmlPage);
-    const titleTag = $("title").first().text();
+    const page = parse(htmlPage);
+    const titleTag = elements(page, "title").map(textContent)[0];
 
     if (titleTag === "Coway - Password change message") {
       if (this.skipPasswordChange) {
-        const formUrl = $("form#kc-password-change-form").attr("action");
+        const formUrl = formAction(page, "kc-password-change-form");
         if (formUrl) {
           return { result: formUrl, passwordSkip: true };
         }
@@ -120,7 +134,9 @@ export class CowayAuthClient extends CowayHttpClient {
       );
     }
 
-    const errorMessage = $("p.member_error_msg").text();
+    const errorMessage = elements(page, "p")
+      .filter(el => attribute(el, "class")?.split(/\s+/).includes("member_error_msg"))
+      .map(textContent).join("");
     if (errorMessage === "Your ID or password is incorrect.") {
       throw new AuthError(
         "Coway API authentication error: Invalid username/password.",
@@ -130,8 +146,8 @@ export class CowayAuthClient extends CowayHttpClient {
     return { result: response, passwordSkip: false };
   }
 
-  protected async createEndpointHeader(): Promise<Record<string, string>> {
-    if (this.checkToken) {
+  protected async createEndpointHeader(validate = true): Promise<Record<string, string>> {
+    if (validate && this.checkToken) {
       await this._checkToken();
     }
     return {
@@ -149,12 +165,21 @@ export class CowayAuthClient extends CowayHttpClient {
   // ------------------------------------------------------------------
 
   async login(): Promise<void> {
-    const { loginUrl, cookies } = await this.getLoginCookies();
-    const authCode = await this.getAuthCode(loginUrl, cookies);
-    const tokens = await this.getToken(authCode);
-    this.accessToken = tokens.accessToken;
-    this.refreshToken = tokens.refreshToken;
-    this.tokenExpiration = new Date(Date.now() + 3600 * 1000);
+    this.loginPending ??= this.signIn().finally(() => { this.loginPending = null; });
+    await this.loginPending;
+  }
+
+  private async signIn(): Promise<void> {
+    if (this.tokenProvider) {
+      await this.readToken();
+    } else {
+      const { loginUrl, cookies } = await this.getLoginCookies();
+      const authCode = await this.getAuthCode(loginUrl, cookies);
+      const tokens = await this.getToken(authCode);
+      this.accessToken = tokens.accessToken;
+      this.refreshToken = tokens.refreshToken;
+      this.tokenExpiration = new Date(Date.now() + tokens.lifetime);
+    }
     this.countryCode = await this.getCountryCode();
     this.places = await this.getPlaces();
   }
@@ -177,8 +202,7 @@ export class CowayAuthClient extends CowayHttpClient {
     }
 
     const cookies = response.headers.get("set-cookie") ?? "";
-    const $ = cheerio.load(html);
-    const loginUrl = $("form#kc-form-login").attr("action");
+    const loginUrl = formAction(parse(html), "kc-form-login");
 
     if (!loginUrl) {
       throw new CowayError(
@@ -245,7 +269,7 @@ export class CowayAuthClient extends CowayHttpClient {
 
   private async getToken(
     authCode: string,
-  ): Promise<{ accessToken: string; refreshToken: string }> {
+  ): Promise<{ accessToken: string; refreshToken: string; lifetime: number }> {
     const data = {
       authCode,
       redirectUrl: Endpoint.REDIRECT_URL,
@@ -270,11 +294,11 @@ export class CowayAuthClient extends CowayHttpClient {
     const accessToken = response.data?.accessToken as string | undefined;
     const refreshToken = response.data?.refreshToken as string | undefined;
     if (accessToken && refreshToken) {
-      return { accessToken, refreshToken };
+      return { accessToken, refreshToken, lifetime: tokenLifetime(response.data) };
     }
 
     throw new CowayError(
-      `Failed fetching Coway access/refresh token for ${this.username}.`,
+      `Failed fetching Coway access/refresh token.`,
     );
   }
 
@@ -284,6 +308,13 @@ export class CowayAuthClient extends CowayHttpClient {
 
   protected async _checkToken(): Promise<void> {
     if (!this.checkToken) return;
+    if (this.loginPending) return this.loginPending;
+    this.refreshPending ??= this.ensureValidToken().finally(() => { this.refreshPending = null; });
+    await this.refreshPending;
+  }
+
+  private async ensureValidToken(): Promise<void> {
+    if (this.tokenProvider) return this.readToken();
 
     if (!this.accessToken || !this.refreshToken || !this.tokenExpiration) {
       await this.login();
@@ -313,7 +344,14 @@ export class CowayAuthClient extends CowayHttpClient {
       signal: AbortSignal.timeout(this.timeout),
     });
 
-    const response = await this.parseResponse(resp);
+    let response;
+    try {
+      response = await this.parseResponse(resp);
+    } catch (error) {
+      if (!(error instanceof AuthError)) throw error;
+      await this.login();
+      return;
+    }
 
     if ("error" in response) {
       await this.login();
@@ -325,11 +363,11 @@ export class CowayAuthClient extends CowayHttpClient {
 
     if (!this.accessToken || !this.refreshToken) {
       throw new CowayError(
-        `Failed to refresh tokens for ${this.username}.`,
+        `Failed to refresh tokens.`,
       );
     }
 
-    this.tokenExpiration = new Date(Date.now() + 3600 * 1000);
+    this.tokenExpiration = new Date(Date.now() + tokenLifetime(response.data));
   }
 
   // ------------------------------------------------------------------
@@ -338,7 +376,7 @@ export class CowayAuthClient extends CowayHttpClient {
 
   private async getCountryCode(): Promise<string> {
     const endpoint = `${Endpoint.BASE_URI}${Endpoint.USER_INFO}`;
-    const headers = await this.createEndpointHeader();
+    const headers = await this.createEndpointHeader(false);
     const response = await this.getEndpoint(endpoint, headers, null);
 
     if ("data" in response) {
@@ -352,7 +390,7 @@ export class CowayAuthClient extends CowayHttpClient {
         | undefined;
       if (countryCode) return countryCode;
       throw new CowayError(
-        `Failed to get country code for ${this.username}.`,
+        `Failed to get country code.`,
       );
     }
 
@@ -363,7 +401,7 @@ export class CowayAuthClient extends CowayHttpClient {
     }
 
     throw new CowayError(
-      `Unexpected response getting country code for ${this.username}.`,
+      `Unexpected response getting country code.`,
     );
   }
 
@@ -376,7 +414,7 @@ export class CowayAuthClient extends CowayHttpClient {
       pageSize: "20",
       timezoneId: Parameter.TIMEZONE,
     };
-    const headers = await this.createEndpointHeader();
+    const headers = await this.createEndpointHeader(false);
     const response = await this.getEndpoint(endpoint, headers, params);
 
     if ("error" in response) {
@@ -388,7 +426,7 @@ export class CowayAuthClient extends CowayHttpClient {
     const raw = response.data?.content as PlaceSummary[] | undefined;
     if (!raw?.length) {
       throw new NoPlaces(
-        `No places found associated with ${this.username}.`,
+        `No places found associated with the account.`,
       );
     }
     // API may return placeId as a number — coerce to string at the boundary

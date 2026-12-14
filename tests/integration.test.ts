@@ -2,7 +2,7 @@
  * Integration tests for coway-js against the real Coway IoCare API.
  *
  * Requires COWAY_USERNAME and COWAY_PASSWORD in .anton/test-app/.env
- * Tests are automatically skipped when credentials are not available.
+ * Run only with COWAY_LIVE_TESTS=1 and a dedicated test account.
  *
  * Run:  npx vitest run tests/integration.test.ts
  */
@@ -54,7 +54,7 @@ function loadEnv(): { username: string; password: string } | null {
   return { username, password };
 }
 
-const creds = loadEnv();
+const creds = process.env.COWAY_LIVE_TESTS === "1" ? loadEnv() : null;
 const HAS_CREDENTIALS = creds !== null;
 
 // ---------------------------------------------------------------------------

@@ -50,3 +50,23 @@ describe("CowayAuthClient – _checkToken", () => {
     expect(loginSpy).toHaveBeenCalled();
   });
 });
+
+it("shares an in-flight sign-in and parses a Coway login form", async () => {
+  const client = new CowayClient("test", "test");
+  const fetch = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(new Response('<form id="kc-form-login" action="https://example.test/sign-in"></form>'))
+    .mockResolvedValueOnce(Object.defineProperty(new Response(""), "url", {
+      value: "https://example.test/redirect?state=ok&code=sample&session=1",
+    }))
+    .mockResolvedValueOnce(Response.json({ data: { accessToken: "a", refreshToken: "r", expiresIn: 7200 } }))
+    .mockResolvedValueOnce(Response.json({ data: { memberInfo: { countryCode: "US" } } }))
+    .mockResolvedValueOnce(Response.json({ data: { content: [{ placeId: 1, deviceCnt: 1 }] } }));
+  try {
+    await Promise.all([client.login(), client.login()]);
+    expect(fetch).toHaveBeenCalledTimes(5);
+    expect(fetch.mock.calls[1][0]).toBe("https://example.test/sign-in");
+    expect(JSON.parse(String(fetch.mock.calls[2][1]?.body)).authCode).toBe("sample");
+  } finally {
+    fetch.mockRestore();
+  }
+});

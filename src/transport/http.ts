@@ -10,6 +10,7 @@ import {
 } from "../constants.js";
 import {
   AuthError,
+  RateLimited,
   CowayError,
   ServerMaintenance,
 } from "../errors.js";
@@ -139,15 +140,19 @@ export class CowayHttpClient {
   }
 
   protected async parseResponse(resp: Response): Promise<JsonObject> {
+    if (resp.status === 429) throw new RateLimited("Coway rate limit reached");
     if (resp.status !== 200) {
       const errorText = await resp.text();
       let errorJson: JsonObject;
       try {
         errorJson = JSON.parse(errorText);
       } catch {
-        throw new CowayError(`Could not parse JSON: ${errorText}`);
+        throw new CowayError("Could not parse JSON error response");
       }
 
+      if (!errorJson || typeof errorJson !== "object") {
+        throw new CowayError("Unexpected Coway error response");
+      }
       if ("error" in errorJson) {
         return { error: errorJson };
       }
@@ -171,29 +176,36 @@ export class CowayHttpClient {
       throw new CowayError("Could not parse JSON response");
     }
 
-    if (response.data && response.data.maintainInfos) {
+    if (!response || typeof response !== "object" || Array.isArray(response)) {
+      throw new CowayError("Unexpected Coway response");
+    }
+    if (response.code === "M1000" || response.data?.maintainInfos) {
       throw new ServerMaintenance(
         "Coway Servers are undergoing maintenance.",
       );
     }
 
     if ("error" in response) {
-      if (response.error.message === ErrorMessages.INVALID_REFRESH_TOKEN) {
+      if (response.error?.message === ErrorMessages.INVALID_REFRESH_TOKEN) {
         throw new AuthError(
           `Coway Auth error: Coway IoCare authentication failed: ${ErrorMessages.INVALID_REFRESH_TOKEN}`,
         );
       }
       throw new CowayError(
-        `Coway error message: ${response.error.message}`,
+        `Coway error message: ${response.error?.message}`,
       );
     }
 
+    if (response.code != null && response.code !== "S1000") {
+      throw new CowayError("Coway rejected the data request");
+    }
     return response;
   }
 
   protected async controlCommandResponse(
     resp: Response,
   ): Promise<JsonObject | string> {
+    if (resp.status === 429) throw new RateLimited("Coway rate limit reached");
     const text = await resp.text();
     let response: JsonObject;
     try {
@@ -206,6 +218,9 @@ export class CowayHttpClient {
       return JSON.stringify(response);
     }
 
+    if (!response || typeof response !== "object" || Array.isArray(response)) {
+      throw new CowayError("Unexpected Coway command response");
+    }
     if (response.data?.maintainInfos) {
       throw new ServerMaintenance(
         "Coway Servers are undergoing maintenance.",
