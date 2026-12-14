@@ -21,7 +21,12 @@ export class CowayMaintenanceClient extends CowayAuthClient {
   protected serverMaintenance: MaintenanceInfo | null = null;
   private noticesCheckedAt: Date | null = null;
 
-  async asyncServerMaintenanceNotice(): Promise<void> {
+  async maintenanceNotice(): Promise<MaintenanceInfo | null> {
+    await this.fetchMaintenanceNotice();
+    return this.serverMaintenance;
+  }
+
+  async fetchMaintenanceNotice(): Promise<void> {
     if (this.checkToken) {
       await this._checkToken();
     }
@@ -65,7 +70,10 @@ export class CowayMaintenanceClient extends CowayAuthClient {
     this.noticesCheckedAt = now;
 
     const notices = listResponse.data?.content as JsonObject[] | undefined;
-    if (!notices?.length) return;
+    if (!notices?.length) {
+      this.serverMaintenance = null;
+      return;
+    }
 
     const noticeSeq = notices[0].noticeSeq as number;
 

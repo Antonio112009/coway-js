@@ -49,6 +49,10 @@ export class CowayAuthClient extends CowayHttpClient {
   private loginPending: Promise<void> | null = null;
   private refreshPending: Promise<void> | null = null;
 
+  useTokenProvider(provider: () => Promise<string>): void {
+    this.tokenProvider = provider;
+  }
+
   private async readToken(): Promise<void> {
     const token = await this.tokenProvider?.();
     if (!token?.trim()) throw new AuthError("Token provider returned no access token");

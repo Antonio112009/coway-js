@@ -1,3 +1,4 @@
+import { capabilitiesFor } from "./capabilities.js";
 /** Parsing logic for building CowayPurifier objects from raw API/HTML data. */
 
 import { parse, elements, textContent } from "../html.js";
@@ -330,7 +331,7 @@ export function buildPurifier(
     deviceId: dev.deviceSerial != null ? String(dev.deviceSerial) : null,
     model: deviceInfo.productName != null ? String(deviceInfo.productName) : null,
     modelCode: dev.productModel != null ? String(dev.productModel) : null,
-    code: deviceInfo.modelCode != null ? String(deviceInfo.modelCode) : null,
+    code: deviceInfo.modelCode != null ? String(deviceInfo.modelCode) : dev.modelCode || null,
     name: dev.dvcNick != null ? String(dev.dvcNick) : null,
     productName: deviceInfo.prodName != null ? String(deviceInfo.prodName) : null,
     placeId: dev.placeId != null ? String(dev.placeId) : null,
@@ -388,7 +389,8 @@ export function buildPurifier(
     nightMode: modeValue == null ? null : modeValue === 2,
     rapidMode: modeValue == null ? null : modeValue === 5,
     fanSpeed: (status["0003"] as number) ?? null,
-    lightOn: status["0007"] == null ? null : status["0007"] === 2,
+    lightOn: status["0007"] == null ? null :
+      capabilitiesFor(deviceAttr).lightModes.length > 2 ? status["0007"] !== 2 : status["0007"] === 2,
     lightMode: (status["0007"] as number) ?? null,
     buttonLock: (status["0024"] as number) ?? null,
     timer: parsedInfo.timerInfo,
